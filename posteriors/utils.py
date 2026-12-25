@@ -1,4 +1,4 @@
-from typing import Callable, Any, Tuple, Sequence
+from typing import Callable, Any, Tuple, Sequence, TypeVar
 import operator
 from functools import partial, wraps
 import contextlib
@@ -103,6 +103,49 @@ def linearized_forward_diag(
     linearised_chol = torch.linalg.cholesky((jac * sd_diag**2) @ jac.transpose(-1, -2))
 
     return forward_vals, linearised_chol, aux
+
+
+_Params = TypeVar("_Params")
+_Batch = TypeVar("_Batch")
+_Aux = TypeVar("_Aux")
+
+
+def linearized_forward_dense(
+    forward_func: Callable[[_Params, _Batch], tuple[Tensor, _Aux]],
+    params: _Params,
+    batch: _Batch,
+    cov: Tensor,
+) -> tuple[Tensor, Tensor, _Aux]:
+    """Linearize a forward function under a dense Gaussian parameter posterior.
+
+    For each example, the predictive covariance is $J \\Sigma J^T$, where
+    $J$ is the Jacobian at the posterior mean and $\\Sigma$ is the parameter
+    covariance. The predictive covariance must be positive definite.
+
+    Args:
+        forward_func: Function taking params and batch and returning a tensor
+            of shape (batch_size, output_dim) and auxiliary tensors.
+        params: PyTree of posterior mean parameters.
+        batch: PyTree of batched inputs.
+        cov: Parameter covariance of shape (num_params, num_params), in the
+            order returned by `optree.integrations.torch.tree_ravel(params)`.
+
+    Returns:
+        A tuple of forward values, lower Cholesky factors of shape
+        (batch_size, output_dim, output_dim), and auxiliary output.
+    """
+    flat_params, unravel = tree_ravel(params)
+
+    def forward(flat: Tensor) -> tuple[Tensor, tuple[Tensor, _Aux]]:
+        values, aux = forward_func(unravel(flat), batch)
+        return values, (values, aux)
+
+    # Return the primal values as auxiliary output to evaluate the model once.
+    with CatchAuxError():
+        jac, (values, aux) = jacrev(forward, has_aux=True)(flat_params)
+
+    chol = torch.linalg.cholesky(jac @ cov @ jac.transpose(-1, -2))
+    return values, chol, aux
 
 
 def hvp(
