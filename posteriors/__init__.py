@@ -7,6 +7,7 @@ from posteriors import optim
 from posteriors.utils import CatchAuxError
 from posteriors.utils import model_to_function
 from posteriors.utils import linearized_forward_diag
+from posteriors.utils import linearized_forward_dense
 from posteriors.utils import hvp
 from posteriors.utils import fvp
 from posteriors.utils import empirical_fisher

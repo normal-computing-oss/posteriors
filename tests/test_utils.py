@@ -8,6 +8,7 @@ from posteriors import (
     CatchAuxError,
     model_to_function,
     linearized_forward_diag,
+    linearized_forward_dense,
     hvp,
     fvp,
     empirical_fisher,
@@ -157,6 +158,76 @@ def test_linearized_forward_diag():
         jac_i = jac_flat[i]
         delta = jac_i @ torch.diag(sd_diag_flat**2) @ jac_i.T
         assert torch.allclose(lin_cov[i], delta, atol=1e-5)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_linearized_forward_dense(dtype: torch.dtype) -> None:
+    # A shared scalar bias and a matrix weight, in reverse insertion order.
+    params = {
+        "weight": (torch.tensor([[1.0], [-2.0]], dtype=dtype),),
+        "bias": (torch.tensor(0.5, dtype=dtype),),
+    }
+    x = torch.tensor([[1.0], [-2.0], [0.5]], dtype=dtype)
+    cov = torch.tensor(
+        [[2.0, 0.3, -0.2], [0.3, 1.0, 0.4], [-0.2, 0.4, 1.5]], dtype=dtype
+    )
+
+    def forward(
+        p: dict[str, tuple[torch.Tensor]],
+        batch: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        y = batch["x"] @ p["weight"][0].T + p["bias"][0]
+        return y, {"squared": y.square()}
+
+    mean, chol, aux = linearized_forward_dense(forward, params, {"x": x}, cov)
+    expected = torch.cat((x, -2 * x), dim=1) + 0.5
+    torch.testing.assert_close(mean, expected)
+    torch.testing.assert_close(aux["squared"], expected.square())
+    # tree_ravel orders the parameters as bias, weight[0], weight[1].
+    jac = torch.cat(
+        (x.new_ones(len(x), 2, 1), x[:, :, None] * torch.eye(2, dtype=dtype)), dim=2
+    )
+    torch.testing.assert_close(chol, torch.linalg.cholesky(jac @ cov @ jac.mT))
+
+
+def test_linearized_forward_dense_matches_diag() -> None:
+    params = {"w": torch.tensor([0.2, 0.7]), "b": torch.tensor([0.1])}
+    sd = {"w": torch.tensor([0.4, 0.6]), "b": torch.tensor([0.3])}
+    x = torch.tensor([[1.0, 2.0], [-1.0, 0.5]])
+
+    def forward(
+        p: dict[str, torch.Tensor], batch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        z = batch @ p["w"] + p["b"]
+        return z.sin().unsqueeze(-1), z
+
+    cov = torch.diag(tree_ravel(sd)[0].square())
+    dense = linearized_forward_dense(forward, params, x, cov)
+    # mypy treats optree.PyTree as a nominal class in the diagonal API.
+    diag = linearized_forward_diag(forward, params, x, sd)  # type: ignore[arg-type]
+    torch.testing.assert_close(dense, diag)
+
+
+def test_linearized_forward_dense_transforms() -> None:
+    x = torch.tensor([[2.0]])
+    means = torch.tensor([1.0, 3.0])
+    covs = torch.tensor([[[4.0]], [[9.0]]])
+
+    def forward(
+        p: torch.Tensor, batch: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return batch * p.square(), p
+
+    def predict(p: torch.Tensor, cov: torch.Tensor) -> torch.Tensor:
+        return linearized_forward_dense(forward, p, x, cov)[1].sum()
+
+    # For positive p the Cholesky factor is 2 * x * p * sqrt(cov).
+    torch.testing.assert_close(
+        torch.vmap(predict)(means, covs), torch.tensor([8.0, 36.0])
+    )
+    grads = torch.vmap(torch.func.grad(predict, argnums=(0, 1)))(means, covs)
+    torch.testing.assert_close(grads[0], torch.tensor([8.0, 12.0]))
+    torch.testing.assert_close(grads[1], torch.tensor([[[1.0]], [[2.0]]]))
 
 
 def test_hvp():
